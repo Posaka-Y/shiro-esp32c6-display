@@ -1,8 +1,10 @@
-// Weather + clock display v2 for Waveshare ESP32-C6-LCD-1.47
-// ST7789 172x320, SPI: MOSI=6 SCLK=7 CS=14 DC=15 RST=21 BL=22, BOOT button=9
+// Weather + clock display v2.1 for Waveshare ESP32-C6-LCD-1.47
+// ST7789 172x320 panel shown landscape 320x172 (software rotation),
+// SPI: MOSI=6 SCLK=7 CS=14 DC=15 RST=21 BL=22, BOOT button=9
 // Main: weather + clock. BOOT short press: weather detail -> clock/info detail -> main.
 // 10s idle returns to main. BOOT long press (>2s): erase saved Wi-Fi and restart.
-// First boot: SoftAP "Shiro-Setup" + web form at 192.168.4.1, credentials in NVS.
+// First boot: SoftAP "Shiro-Setup" + QR code on screen + captive portal web
+// form at 192.168.4.1, credentials in NVS. (v2.1)
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -28,10 +30,18 @@
 #include "esp_crt_bundle.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "lwip/sockets.h"
+#include "qr_v3.h"
 
-#define W 172
-#define H 320
-static uint16_t fb[W * H];
+// Landscape 320x172 logical screen, software-rotated into the portrait
+// 172x320 panel buffer (panel config/gap unchanged from verified v1/v2,
+// so no MADCTL rotation guesswork). Set LANDSCAPE_FLIP 1 if upside down.
+#define W 320
+#define H 172
+#define PW 172
+#define PH 320
+#define LANDSCAPE_FLIP 0
+static uint16_t fb[PW * PH];
 static esp_lcd_panel_handle_t panel;
 static const char *TAG = "wxclock";
 
@@ -59,6 +69,12 @@ static char g_ip[20] = "-";
 static int g_rssi = 0;
 static double g_lat = 35.18, g_lon = 136.91; // fallback: Nagoya
 static char g_city[32] = "NAGOYA (FALLBACK)";
+static volatile int g_loc_override = 0; // user-set lat/lon in NVS wins over IP geoloc
+// setup QR cache: payload "WIFI:T:nopass;S:Shiro-Setup;;" (29 chars)
+// byte mode ECC-M -> version 3, 29x29 modules (see qr_v3.h)
+#define QR_MAX QR_V3_SIZE
+static uint8_t g_qr[QR_MAX * QR_MAX];
+static int g_qr_size = 0; // modules per side, 0 = not generated / failed
 
 // ---------- drawing primitives ----------
 static uint16_t C(int r, int g, int b) {
@@ -73,7 +89,14 @@ static uint16_t C(int r, int g, int b) {
 #define COL_RAIN     C(110,180,255)
 #define COL_LINE     C(55,75,110)
 
-static void px(int x, int y, uint16_t c) { if (x>=0 && x<W && y>=0 && y<H) fb[y*W+x]=c; }
+static void px(int x, int y, uint16_t c) {
+    if (x<0 || x>=W || y<0 || y>=H) return;
+#if LANDSCAPE_FLIP
+    fb[x*PW + (PW-1-y)] = c;
+#else
+    fb[(PH-1-x)*PW + y] = c;
+#endif
+}
 static void rect(int x0,int y0,int x1,int y1,uint16_t c){
     for(int y=y0;y<=y1;y++) for(int x=x0;x<=x1;x++) px(x,y,c);
 }
@@ -99,11 +122,11 @@ static void ring(int cx,int cy,int r,int thick,uint16_t c){
 }
 static void bg(void){
     for(int y=0;y<H;y++){
-        uint16_t c=C(10,18+y/14,38+y/7);
-        for(int x=0;x<W;x++) fb[y*W+x]=c;
+        uint16_t c=C(10,18+y/8,38+y/4);
+        for(int x=0;x<W;x++) px(x,y,c);
     }
 }
-static void flush(void){ esp_lcd_panel_draw_bitmap(panel,0,0,W,H,fb); }
+static void flush(void){ esp_lcd_panel_draw_bitmap(panel,0,0,PW,PH,fb); }
 
 // ---------- 5x7 font (uppercase) ----------
 static const char *glyph(char ch){
@@ -170,6 +193,9 @@ static void text(int x,int y,const char*s,int scale,uint16_t c){
 static void text_c(int y,const char*s,int scale,uint16_t c){
     text((W-text_w(s,scale))/2,y,s,scale,c);
 }
+static void text_cx(int cx,int y,const char*s,int scale,uint16_t c){
+    text(cx-text_w(s,scale)/2,y,s,scale,c);
+}
 
 // seven-segment style big digits
 static const uint8_t segmap[10]={0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
@@ -184,10 +210,8 @@ static void seg_digit(int x,int y,int w,int h,int d,uint16_t c){
     if(s&0x20) rect(x,y+t/2,x+t-1,y+h/2,c);                   // f
     if(s&0x40) rect(x+t/2,y+h/2-t/2,x+w-t/2,y+h/2+t/2-1,c);   // g
 }
-static void big_time(int y,int hh,int mm,uint16_t c){
+static void big_time(int x,int y,int hh,int mm,uint16_t c){
     int dw=30,dh=54,gap=6,cw=10;
-    int total=dw*4+gap*3+cw;
-    int x=(W-total)/2;
     seg_digit(x,y,dw,dh,hh/10,c); x+=dw+gap;
     seg_digit(x,y,dw,dh,hh%10,c); x+=dw+gap;
     ellipse(x+cw/2,y+dh/3,3,3,c);
@@ -354,20 +378,33 @@ static int jarr_str(const char*p,int idx,char*out,size_t cap){
 }
 
 static void fetch_geoloc(void){
-    char *r=http_get("http://ip-api.com/json/?fields=status,lat,lon,city",0);
+    if(g_loc_override){
+        ESP_LOGI(TAG,"location override %.4f %.4f %s, skipping IP geoloc",g_lat,g_lon,g_city);
+        return;
+    }
+    char *r=http_get("http://ip-api.com/json/?fields=status,lat,lon,city,countryCode",0);
     if(!r){ ESP_LOGW(TAG,"geoloc failed, using fallback"); return; }
-    char status[16]={0},city[32]={0};
+    char status[16]={0},city[32]={0},cc[8]={0};
     const char*p=jfind(r,"status");
     if(p) jarr_str(p-1,0,status,sizeof(status));
-    if(strcmp(status,"success")==0){
-        g_lat=jnum(r,"lat",g_lat);
-        g_lon=jnum(r,"lon",g_lon);
+    p=jfind(r,"countryCode");
+    if(p) jarr_str(p-1,0,cc,sizeof(cc));
+    double lat=jnum(r,"lat",0),lon=jnum(r,"lon",0);
+    // guard: user is in Japan; a foreign IP-geoloc result (e.g. Brazil via
+    // some ISP/VPN egress) is worse than the Nagoya fallback
+    int in_japan = (lat>=20.0&&lat<=46.0&&lon>=122.0&&lon<=154.0);
+    if(strcmp(status,"success")==0 && in_japan && (cc[0]==0||strcmp(cc,"JP")==0)){
+        g_lat=lat;
+        g_lon=lon;
         p=jfind(r,"city");
         if(p&&jarr_str(p-1,0,city,sizeof(city))&&city[0]){
             strncpy(g_city,city,sizeof(g_city)-1);
             for(char*q=g_city;*q;q++) if(*q>='a'&&*q<='z') *q-=32;
         }
         ESP_LOGI(TAG,"geoloc %.3f %.3f %s",g_lat,g_lon,g_city);
+    } else {
+        ESP_LOGW(TAG,"geoloc rejected (status=%s cc=%s %.2f %.2f), using Nagoya fallback",
+            status,cc,lat,lon);
     }
     free(r);
 }
@@ -470,9 +507,43 @@ static void save_creds(const char*ssid,const char*pass){
     nvs_close(h);
 }
 static void erase_creds(void){
+    // Wi-Fi only; saved location (separate "loc" namespace) survives reset
     nvs_handle_t h;
     if(nvs_open("wifi",NVS_READWRITE,&h)!=ESP_OK) return;
     nvs_erase_all(h);
+    nvs_commit(h);
+    nvs_close(h);
+}
+// user location override, stored as strings in its own namespace
+static void load_location(void){
+    nvs_handle_t h;
+    if(nvs_open("loc",NVS_READONLY,&h)!=ESP_OK) return;
+    char lat[24]={0},lon[24]={0},city[32]={0};
+    size_t n=sizeof(lat); esp_err_t e1=nvs_get_str(h,"lat",lat,&n);
+    n=sizeof(lon); esp_err_t e2=nvs_get_str(h,"lon",lon,&n);
+    n=sizeof(city); nvs_get_str(h,"city",city,&n);
+    nvs_close(h);
+    if(e1==ESP_OK&&e2==ESP_OK&&lat[0]&&lon[0]){
+        g_lat=strtod(lat,NULL);
+        g_lon=strtod(lon,NULL);
+        g_loc_override=1;
+        if(city[0]){
+            strncpy(g_city,city,sizeof(g_city)-1);
+            for(char*q=g_city;*q;q++) if(*q>='a'&&*q<='z') *q-=32;
+        } else {
+            snprintf(g_city,sizeof(g_city),"CUSTOM %.2f %.2f",g_lat,g_lon);
+        }
+        ESP_LOGI(TAG,"saved location %.4f %.4f %s",g_lat,g_lon,g_city);
+    }
+}
+static void save_location(const char*lat,const char*lon,const char*city){
+    nvs_handle_t h;
+    if(nvs_open("loc",NVS_READWRITE,&h)!=ESP_OK) return;
+    if(lat[0]&&lon[0]){
+        nvs_set_str(h,"lat",lat);
+        nvs_set_str(h,"lon",lon);
+    }
+    if(city[0]) nvs_set_str(h,"city",city);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -508,39 +579,115 @@ static int form_field(const char*body,const char*name,char*out,size_t cap){
     return 0;
 }
 static esp_err_t root_get(httpd_req_t*req){
-    static const char*html=
+    // same page in setup AP and later on LAN (http://<ESP32 IP>/):
+    // blank SSID/password keeps saved Wi-Fi, location fields fix weather place
+    static char html[2048];
+    snprintf(html,sizeof(html),
         "<!DOCTYPE html><html><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         "<title>Shiro Setup</title></head><body style='font-family:sans-serif;margin:2em'>"
-        "<h2>Weather Clock Wi-Fi Setup</h2>"
+        "<h2>Weather Clock Setup</h2>"
+        "<p>Current location: %.4f, %.4f (%s)%s</p>"
         "<form method=POST action=/save>"
-        "<p>SSID<br><input name=ssid style='width:100%;font-size:1.2em'></p>"
-        "<p>Password<br><input name=pass type=password style='width:100%;font-size:1.2em'></p>"
+        "<p>SSID%s<br><input name=ssid style='width:100%%;font-size:1.2em'></p>"
+        "<p>Password<br><input name=pass type=password style='width:100%%;font-size:1.2em'></p>"
+        "<hr><p>Weather location (optional, overrides IP estimate)<br>"
+        "Latitude<br><input name=lat inputmode=decimal placeholder='35.18' style='width:100%%;font-size:1.2em'><br>"
+        "Longitude<br><input name=lon inputmode=decimal placeholder='136.91' style='width:100%%;font-size:1.2em'><br>"
+        "City name (display)<br><input name=city placeholder='NAGOYA' style='width:100%%;font-size:1.2em'></p>"
         "<p><button style='font-size:1.2em;padding:.5em 2em'>Save &amp; Restart</button></p>"
-        "</form></body></html>";
+        "</form></body></html>",
+        g_lat,g_lon,g_city,g_loc_override?" [saved]":"",
+        g_setup_mode?"":" (blank = keep current)");
     httpd_resp_set_type(req,"text/html");
     return httpd_resp_send(req,html,HTTPD_RESP_USE_STRLEN);
 }
 static esp_err_t save_post(httpd_req_t*req){
-    char body[512]={0};
+    char body[1024]={0};
     int got=httpd_req_recv(req,body,sizeof(body)-1);
     if(got<=0) return ESP_FAIL;
     body[got]=0;
-    char ssid[33]={0},pass[65]={0};
+    char ssid[33]={0},pass[65]={0},lat[24]={0},lon[24]={0},city[32]={0};
     form_field(body,"ssid",ssid,sizeof(ssid));
     form_field(body,"pass",pass,sizeof(pass));
-    if(!ssid[0]){
+    form_field(body,"lat",lat,sizeof(lat));
+    form_field(body,"lon",lon,sizeof(lon));
+    form_field(body,"city",city,sizeof(city));
+    if(g_setup_mode&&!ssid[0]){
         httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"SSID required");
         return ESP_FAIL;
     }
-    save_creds(ssid,pass);
+    if((lat[0]==0)!=(lon[0]==0)){
+        httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Latitude and longitude both required");
+        return ESP_FAIL;
+    }
+    if(ssid[0]) save_creds(ssid,pass);
+    if(lat[0]||city[0]) save_location(lat,lon,city);
     httpd_resp_set_type(req,"text/html");
     httpd_resp_send(req,"<h2>Saved. Restarting...</h2>",HTTPD_RESP_USE_STRLEN);
-    ESP_LOGI(TAG,"credentials saved for %s, restarting",ssid);
+    ESP_LOGI(TAG,"settings saved (ssid=%s lat=%s lon=%s city=%s), restarting",
+        ssid[0]?ssid:"(keep)",lat,lon,city);
     vTaskDelay(pdMS_TO_TICKS(800));
     esp_restart();
     return ESP_OK;
 }
+// ---- setup QR generation (self-contained encoder, qr_v3.h) ----
+// espressif/qrcode via component manager is not fetched under PlatformIO,
+// so a fixed V3-M byte-mode encoder is bundled instead. Host-verified:
+// matrix identical to python-qrcode (mask 0), zxing decodes the payload.
+static void generate_setup_qr(void){
+    if(g_qr_size) return;
+    g_qr_size = qr_encode_v3m("WIFI:T:nopass;S:Shiro-Setup;;", g_qr);
+    ESP_LOGI(TAG, "setup QR generated: %dx%d modules", g_qr_size, g_qr_size);
+}
+
+// ---- captive portal: DNS hijack (all A queries -> 192.168.4.1) ----
+static void dns_task(void *arg){
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if(s < 0){ ESP_LOGW(TAG, "dns socket failed"); vTaskDelete(NULL); return; }
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(53);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if(bind(s, (struct sockaddr*)&addr, sizeof(addr)) < 0){
+        ESP_LOGW(TAG, "dns bind failed"); close(s); vTaskDelete(NULL); return;
+    }
+    ESP_LOGI(TAG, "captive DNS server on :53");
+    static uint8_t buf[512];
+    while(1){
+        struct sockaddr_in from; socklen_t fl = sizeof(from);
+        int n = recvfrom(s, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fl);
+        if(n < 12) continue;
+        // find end of QNAME
+        int p = 12;
+        while(p < n && buf[p]) p += buf[p] + 1;
+        p++; // root label
+        if(p + 4 > n) continue;
+        int qtype = (buf[p] << 8) | buf[p + 1];
+        int qend = p + 4; // end of question section
+        buf[2] = 0x81; buf[3] = 0x80;           // response, no error
+        buf[6] = 0; buf[7] = (qtype == 1) ? 1 : 0; // ANCOUNT (A only)
+        buf[8] = buf[9] = buf[10] = buf[11] = 0;
+        int out = qend;
+        if(qtype == 1 && out + 16 <= (int)sizeof(buf)){
+            buf[out++] = 0xC0; buf[out++] = 0x0C;      // name pointer
+            buf[out++] = 0; buf[out++] = 1;            // type A
+            buf[out++] = 0; buf[out++] = 1;            // class IN
+            buf[out++] = 0; buf[out++] = 0; buf[out++] = 0; buf[out++] = 60; // TTL
+            buf[out++] = 0; buf[out++] = 4;            // RDLEN
+            buf[out++] = 192; buf[out++] = 168; buf[out++] = 4; buf[out++] = 1;
+        }
+        sendto(s, buf, out, 0, (struct sockaddr*)&from, fl);
+    }
+}
+// unknown paths (captive-portal probes etc.) -> setup page
+static esp_err_t captive_404(httpd_req_t *req, httpd_err_code_t err){
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
 static void start_setup_ap(void){
     g_setup_mode=1;
     esp_netif_create_default_wifi_ap();
@@ -561,8 +708,11 @@ static void start_setup_ap(void){
         httpd_uri_t save={.uri="/save",.method=HTTP_POST,.handler=save_post};
         httpd_register_uri_handler(srv,&root);
         httpd_register_uri_handler(srv,&save);
+        httpd_register_err_handler(srv,HTTPD_404_NOT_FOUND,captive_404);
     }
-    ESP_LOGI(TAG,"setup AP started: Shiro-Setup / 192.168.4.1");
+    generate_setup_qr();
+    xTaskCreate(dns_task,"dns",4096,NULL,4,NULL);
+    ESP_LOGI(TAG,"setup AP started: Shiro-Setup / 192.168.4.1 (captive portal)");
 }
 
 static int connect_sta(const char*ssid,const char*pass){
@@ -598,7 +748,21 @@ static int connect_sta(const char*ssid,const char*pass){
     return g_wifi_connected;
 }
 
+static void start_settings_server(void){
+    // reachable on LAN at http://<ESP32 IP>/ to fix location without reset
+    httpd_config_t hc=HTTPD_DEFAULT_CONFIG();
+    httpd_handle_t srv=NULL;
+    if(httpd_start(&srv,&hc)==ESP_OK){
+        httpd_uri_t root={.uri="/",.method=HTTP_GET,.handler=root_get};
+        httpd_uri_t save={.uri="/save",.method=HTTP_POST,.handler=save_post};
+        httpd_register_uri_handler(srv,&root);
+        httpd_register_uri_handler(srv,&save);
+        ESP_LOGI(TAG,"settings page at http://%s/",g_ip);
+    }
+}
+
 static void net_task(void*arg){
+    load_location();
     char ssid[33]={0},pass[65]={0};
     if(!load_creds(ssid,sizeof(ssid),pass,sizeof(pass))){
         ESP_LOGI(TAG,"no saved wifi, setup mode");
@@ -616,6 +780,7 @@ static void net_task(void*arg){
         return;
     }
     ESP_LOGI(TAG,"wifi connected, IP %s",g_ip);
+    start_settings_server();
     setenv("TZ","JST-9",1);
     tzset();
     esp_sntp_config_t sntp_cfg=ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
@@ -651,143 +816,148 @@ static void footer_status(void){
     if(g_setup_mode) snprintf(buf,sizeof(buf),"SETUP MODE");
     else if(g_wifi_connected) snprintf(buf,sizeof(buf),"WIFI OK %dDBM",g_rssi);
     else snprintf(buf,sizeof(buf),"WIFI...");
-    text_c(H-16,buf,1,COL_DIM);
+    text_c(H-15,buf,1,COL_DIM);
 }
+// Landscape layouts. Content kept >=14px from sides, >=12px from top/bottom
+// (rounded corners, ~12px radius assumed); background fills full frame.
 static void draw_setup(void){
     bg();
-    text_c(30,"WI-FI SETUP",2,COL_ACCENT);
-    draw_wx_icon(W/2,95,2,1);
-    text_c(140,"1. JOIN AP:",2,COL_WHITE);
-    text_c(162,"SHIRO-SETUP",2,COL_WARM);
-    text_c(196,"2. OPEN IN BROWSER:",1,COL_WHITE);
-    text_c(214,"192.168.4.1",2,COL_WARM);
-    text_c(248,"3. ENTER HOME WI-FI",1,COL_WHITE);
-    text_c(264,"SSID + PASSWORD",1,COL_WHITE);
-    footer_status();
+    if(g_qr_size > 0){
+        // QR left: 29 modules + 8 quiet = 37, 4px/module = 148px card
+        int scale = (H - 24) / (g_qr_size + 8);
+        if(scale < 1) scale = 1;
+        int total = (g_qr_size + 8) * scale;
+        int x0 = 14, y0 = (H - total) / 2;
+        rect(x0, y0, x0 + total - 1, y0 + total - 1, C(255,255,255));
+        for(int y = 0; y < g_qr_size; y++)
+            for(int x = 0; x < g_qr_size; x++)
+                if(g_qr[y * QR_MAX + x]){
+                    int px0 = x0 + (x + 4) * scale, py0 = y0 + (y + 4) * scale;
+                    rect(px0, py0, px0 + scale - 1, py0 + scale - 1, C(0,0,0));
+                }
+        int tx = x0 + total + 16; // 178
+        text(tx, 22, "WI-FI SETUP", 2, COL_ACCENT);
+        text(tx, 52, "1. SCAN QR", 1, COL_WHITE);
+        text(tx, 68, "   JOIN AP:", 1, COL_WHITE);
+        text(tx, 84, "SHIRO-SETUP", 2, COL_WARM);
+        text(tx, 112, "2. FORM OPENS", 1, COL_WHITE);
+        text(tx, 128, "   OR OPEN", 1, COL_WHITE);
+        text(tx, 144, "192.168.4.1", 1, COL_DIM);
+    } else {
+        text_c(24,"WI-FI SETUP",2,COL_ACCENT);
+        text_c(58,"1. JOIN AP: SHIRO-SETUP",2,COL_WARM);
+        text_c(88,"2. OPEN 192.168.4.1",2,COL_WHITE);
+        text_c(118,"3. ENTER HOME WI-FI SSID + PASSWORD",1,COL_WHITE);
+    }
     flush();
 }
 static void draw_main(void){
     bg();
     struct tm lt; get_local(&lt);
-    char buf[48];
+    char buf[96];
+    // left: clock
     if(g_ntp_synced){
         snprintf(buf,sizeof(buf),"%s %d %s",mon_name(lt.tm_mon),lt.tm_mday,wday_name(lt.tm_wday));
-        text_c(14,buf,2,COL_DIM);
-        big_time(44,lt.tm_hour,lt.tm_min,COL_WHITE);
+        text_cx(92,16,buf,2,COL_DIM);
+        big_time(16,42,lt.tm_hour,lt.tm_min,COL_WHITE);
         snprintf(buf,sizeof(buf),":%02d JST",lt.tm_sec);
-        text_c(108,buf,2,COL_ACCENT);
+        text_cx(92,106,buf,2,COL_ACCENT);
     } else {
-        text_c(14,"-- ---",2,COL_DIM);
-        big_time(44,0,0,COL_DIM);
-        text_c(108,g_wifi_connected?"NTP SYNC...":"WI-FI CONNECT...",1,COL_ACCENT);
+        text_cx(92,16,"-- ---",2,COL_DIM);
+        big_time(16,42,0,0,COL_DIM);
+        text_cx(92,106,g_wifi_connected?"NTP SYNC...":"WI-FI CONNECT...",1,COL_ACCENT);
     }
-    rect(16,136,W-16,137,COL_LINE);
+    text_cx(92,136,"BOOT: DETAIL",1,COL_LINE);
+    rect(184,18,185,H-18,COL_LINE);
+    // right: weather (zone center x=248, content 196..304)
     weather_t w;
     xSemaphoreTake(g_lock,portMAX_DELAY); w=g_wx; xSemaphoreGive(g_lock);
     if(w.valid){
-        draw_wx_icon(42,178,w.code,1);
+        draw_wx_icon(218,48,w.code,1);
         snprintf(buf,sizeof(buf),"%.1f",w.temp);
-        int tw=text_w(buf,4);
-        int x=(W-tw-26)/2+28;
-        text(x,152,buf,4,COL_WHITE);
-        ring(x+tw+8,158,4,1,COL_WHITE);
-        text(x+tw+16,152,"C",3,COL_WHITE);
-        text_c(196,wx_text(w.code),2,COL_ACCENT);
+        text(248,30,buf,3,COL_WHITE);
+        ring(248+text_w(buf,3)+7,36,3,1,COL_WHITE);
+        text_cx(248,74,wx_text(w.code),1,COL_ACCENT);
         snprintf(buf,sizeof(buf),"H %.0f  L %.0f",w.tmax,w.tmin);
-        text_c(222,buf,2,COL_WHITE);
-        snprintf(buf,sizeof(buf),"HUM %.0f%%  WIND %.0fKM/H",w.humidity,w.wind);
-        text_c(246,buf,1,COL_DIM);
-        snprintf(buf,sizeof(buf),"%s  UPD %s",g_city,w.updated);
-        // shrink if too long
-        if(text_w(buf,1)>W-8) snprintf(buf,sizeof(buf),"UPD %s",w.updated);
-        text_c(264,buf,1,COL_DIM);
+        text_cx(248,90,buf,2,COL_WHITE);
+        snprintf(buf,sizeof(buf),"HUM %.0f%% WIND %.0f",w.humidity,w.wind);
+        text_cx(248,116,buf,1,COL_DIM);
+        snprintf(buf,sizeof(buf),"%s UPD %s",g_city,w.updated);
+        if(text_w(buf,1)>108) snprintf(buf,sizeof(buf),"UPD %s",w.updated);
+        text_cx(248,132,buf,1,COL_DIM);
     } else {
-        draw_wx_icon(W/2,180,2,1);
-        text_c(222,g_wifi_connected?"LOADING WEATHER...":"WAITING WI-FI...",1,COL_DIM);
+        draw_wx_icon(248,56,2,1);
+        text_cx(248,96,g_wifi_connected?"LOADING WEATHER...":"WAITING WI-FI...",1,COL_DIM);
     }
-    text_c(292,"BOOT: DETAIL",1,COL_LINE);
     footer_status();
     flush();
 }
 static void draw_wx_detail(void){
     bg();
-    char buf[48];
-    text_c(12,"WEATHER DETAIL",2,COL_ACCENT);
+    char buf[96];
+    text(16,14,"WEATHER DETAIL",2,COL_ACCENT);
     weather_t w;
     xSemaphoreTake(g_lock,portMAX_DELAY); w=g_wx; xSemaphoreGive(g_lock);
     if(!w.valid){
-        text_c(140,"NO DATA YET",2,COL_DIM);
+        text_c(80,"NO DATA YET",2,COL_DIM);
         footer_status(); flush(); return;
     }
-    draw_wx_icon(34,58,w.code,0);
-    snprintf(buf,sizeof(buf),"%.1fC %s",w.temp,wx_text(w.code));
-    if(text_w(buf,2)>W-64) snprintf(buf,sizeof(buf),"%.1fC",w.temp);
-    text(62,48,buf,2,COL_WHITE);
-    snprintf(buf,sizeof(buf),"H %.1f L %.1f",w.tmax,w.tmin);
-    text(62,70,buf,1,COL_DIM);
-    rect(12,92,W-12,93,COL_LINE);
-    text(12,102,"HOUR  TEMP  RAIN",1,COL_DIM);
-    int y=120;
+    snprintf(buf,sizeof(buf),"%.1fC %s  H %.1f L %.1f  RAIN MAX %d%%",
+        w.temp,wx_text(w.code),w.tmax,w.tmin,w.precip_max);
+    if(text_w(buf,1)>W-32) snprintf(buf,sizeof(buf),"%.1fC %s H %.1f L %.1f",
+        w.temp,wx_text(w.code),w.tmax,w.tmin);
+    text(16,38,buf,1,COL_WHITE);
+    rect(16,54,W-16,55,COL_LINE);
+    // 6 hourly columns
     for(int i=0;i<w.nhours;i++){
-        if(w.hprecip[i]>=0)
-            snprintf(buf,sizeof(buf),"%02d:00 %4.1fC %3d%% %s",
-                w.hour[i],w.htemp[i],w.hprecip[i],wx_short(w.hcode[i]));
-        else
-            snprintf(buf,sizeof(buf),"%02d:00 %4.1fC   -  %s",
-                w.hour[i],w.htemp[i],wx_short(w.hcode[i]));
-        text(12,y,buf,2,i==0?COL_WARM:COL_WHITE);
-        y+=26;
+        int cx=42+i*47;
+        snprintf(buf,sizeof(buf),"%02d:00",w.hour[i]);
+        text_cx(cx,64,buf,1,i==0?COL_WARM:COL_DIM);
+        draw_wx_icon(cx,94,w.hcode[i],0);
+        snprintf(buf,sizeof(buf),"%.1f",w.htemp[i]);
+        text_cx(cx,112,buf,2,COL_WHITE);
+        if(w.hprecip[i]>=0) snprintf(buf,sizeof(buf),"%d%%",w.hprecip[i]);
+        else snprintf(buf,sizeof(buf),"-");
+        text_cx(cx,132,buf,1,COL_RAIN);
     }
-    rect(12,y+2,W-12,y+3,COL_LINE);
-    snprintf(buf,sizeof(buf),"RAIN MAX TODAY %d%%",w.precip_max);
-    text_c(y+12,buf,1,COL_RAIN);
-    snprintf(buf,sizeof(buf),"HUM %.0f%% WIND %.0fKM/H",w.humidity,w.wind);
-    text_c(y+28,buf,1,COL_DIM);
-    snprintf(buf,sizeof(buf),"%s UPD %s",g_city,w.updated);
-    if(text_w(buf,1)>W-8) snprintf(buf,sizeof(buf),"UPD %s",w.updated);
-    text_c(y+44,buf,1,COL_DIM);
-    footer_status();
+    snprintf(buf,sizeof(buf),"HUM %.0f%% WIND %.0fKM/H  %s UPD %s",
+        w.humidity,w.wind,g_city,w.updated);
+    if(text_w(buf,1)>W-32) snprintf(buf,sizeof(buf),"HUM %.0f%% WIND %.0fKM/H UPD %s",
+        w.humidity,w.wind,w.updated);
+    text(16,148,buf,1,COL_DIM);
     flush();
 }
 static void draw_clock_detail(void){
     bg();
-    char buf[56];
+    char buf[96];
     struct tm lt; get_local(&lt);
-    text_c(12,"CLOCK / INFO",2,COL_ACCENT);
+    text(16,14,"CLOCK / INFO",2,COL_ACCENT);
     if(g_ntp_synced){
-        snprintf(buf,sizeof(buf),"%04d-%02d-%02d",lt.tm_year+1900,lt.tm_mon+1,lt.tm_mday);
-        text_c(44,buf,2,COL_WHITE);
-        snprintf(buf,sizeof(buf),"%s %s",wday_name(lt.tm_wday),mon_name(lt.tm_mon));
-        text_c(68,buf,2,COL_DIM);
-        big_time(96,lt.tm_hour,lt.tm_min,COL_WHITE);
+        snprintf(buf,sizeof(buf),"%04d-%02d-%02d %s",lt.tm_year+1900,lt.tm_mon+1,lt.tm_mday,wday_name(lt.tm_wday));
+        text(16,40,buf,2,COL_WHITE);
+        big_time(16,66,lt.tm_hour,lt.tm_min,COL_WHITE);
         snprintf(buf,sizeof(buf),":%02d",lt.tm_sec);
-        text_c(160,buf,3,COL_ACCENT);
+        text(178,86,buf,3,COL_ACCENT);
     } else {
-        text_c(80,"TIME NOT SYNCED",2,COL_DIM);
+        text(16,60,"TIME NOT SYNCED",2,COL_DIM);
     }
-    rect(12,196,W-12,197,COL_LINE);
-    int y=208;
-    snprintf(buf,sizeof(buf),"NTP: %s",g_ntp_synced?"SYNCED":"WAITING");
-    text(12,y,buf,1,COL_WHITE); y+=16;
-    snprintf(buf,sizeof(buf),"WI-FI: %s",g_wifi_connected?"CONNECTED":"---");
-    text(12,y,buf,1,COL_WHITE); y+=16;
-    if(g_ssid[0]){ snprintf(buf,sizeof(buf),"SSID: %s",g_ssid); text(12,y,buf,1,COL_DIM); y+=16; }
-    snprintf(buf,sizeof(buf),"IP: %s",g_ip);
-    text(12,y,buf,1,COL_DIM); y+=16;
-    snprintf(buf,sizeof(buf),"RSSI: %d DBM",g_rssi);
-    text(12,y,buf,1,COL_DIM); y+=16;
-    snprintf(buf,sizeof(buf),"LOC: %.2f %.2f",g_lat,g_lon);
-    text(12,y,buf,1,COL_DIM); y+=16;
+    int y=132;
+    snprintf(buf,sizeof(buf),"NTP %s   WI-FI %s %dDBM",
+        g_ntp_synced?"SYNCED":"WAITING",g_wifi_connected?"OK":"---",g_rssi);
+    text(16,y,buf,1,COL_WHITE);
+    snprintf(buf,sizeof(buf),"SSID %s  IP %s",g_ssid[0]?g_ssid:"-",g_ip);
+    if(text_w(buf,1)>W-32) snprintf(buf,sizeof(buf),"IP %s",g_ip);
+    text(16,y+16,buf,1,COL_DIM);
     int64_t up=esp_timer_get_time()/1000000;
-    snprintf(buf,sizeof(buf),"UPTIME: %lldH %02lldM",(long long)up/3600,(long long)(up%3600)/60);
-    text(12,y,buf,1,COL_DIM);
-    footer_status();
+    snprintf(buf,sizeof(buf),"LOC %.2f %.2f%s  UPTIME %lldH %02lldM",
+        g_lat,g_lon,g_loc_override?"*":"",(long long)up/3600,(long long)(up%3600)/60);
+    text(16,y+32,buf,1,COL_DIM);
     flush();
 }
 static void draw_reset_msg(void){
     bg();
-    text_c(130,"WI-FI RESET",2,COL_WARM);
-    text_c(160,"RESTARTING...",1,COL_WHITE);
+    text_c(66,"WI-FI RESET",2,COL_WARM);
+    text_c(94,"RESTARTING...",1,COL_WHITE);
     flush();
 }
 
